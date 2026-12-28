@@ -1,0 +1,8 @@
+# Your live settings folder. my-settings.tar.gz carries the same settings,
+# and the script loads it by itself on the first start.
+/template/
+
+# Backups and leftovers
+/template-old-*/
+/settings-before-extensions.tar.gz
+/.import.*

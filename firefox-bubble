@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Isolated Firefox.
+#   ./firefox-bubble [URL]   daily use: starts from your saved settings, wiped on close
+#   ./firefox-bubble edit    change settings: they are saved into template/ on close
+#   ./firefox-bubble export [FILE]   put your saved settings into one file
+#   ./firefox-bubble import FILE     load settings from such a file
+#   ./firefox-bubble check   show what the inside of the bubble can and cannot reach
+set -euo pipefail
+
+# ---- the one file to share (read-only). Remove the leading # and set the path ----
+# SHARED_FILE="$HOME/path/to/your/file.pdf"
+# ----------------------------------------------------------------------------------
+
+HERE=$(dirname "$(readlink -f "$0")")
+TEMPLATE=$HERE/template
+IN_HOME=/home/user
+PROFILE=$IN_HOME/profile
+RT=/run/user/$UID
+
+die() { echo "firefox-bubble: $*" >&2; exit 1; }
+
+MODE=run
+case "${1:-}" in edit|check|export|import) MODE=$1; shift ;; esac
+
+for c in bwrap python3 flock; do command -v "$c" >/dev/null || die "missing program: $c"; done
+[ -x /usr/lib/firefox/firefox ] || die "Firefox is not installed (sudo pacman -S firefox)"
+for x in ublock-origin privacy-badger duckduckgo; do
+    [ -f "$HERE/$x.xpi" ] || die "$x.xpi is missing from $HERE"
+done
+[ -n "${WAYLAND_DISPLAY:-}" ] || die "needs a Wayland session (X11 is refused: it is not isolated)"
+case $WAYLAND_DISPLAY in /*) WL=$WAYLAND_DISPLAY ;; *) WL=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ;; esac
+
+# Keep only settings, bookmarks and extension data. Cookies, logins, history of
+# open tabs, website data etc. never stay in the template.
+prune_template() {
+    find "$TEMPLATE" -mindepth 1 -maxdepth 1 \
+        ! -name prefs.js ! -name user.js ! -name chrome ! -name places.sqlite \
+        ! -name search.json.mozlz4 ! -name xulstore.json ! -name handlers.json \
+        ! -name containers.json ! -name times.json ! -name compatibility.ini \
+        ! -name extensions ! -name extensions.json ! -name extension-settings.json \
+        ! -name extension-preferences.json ! -name addonStartup.json.lz4 \
+        ! -name browser-extension-data ! -name storage -exec rm -rf {} +
+    # random IDs that would make every session (and both PCs) look like the same person
+    [ ! -f "$TEMPLATE/prefs.js" ] || sed -i -E '/^user_pref\("(browser\.contextual-services\.contextId|browser\.newtabpage\.activity-stream\.impressionId|dom\.push\.userAgentID|toolkit\.telemetry\.cached(ClientID|ProfileGroupID)|app\.normandy\.user_id)"/d' "$TEMPLATE/prefs.js"
+    [ ! -d "$TEMPLATE/storage" ] || find "$TEMPLATE/storage" -mindepth 1 -maxdepth 1 ! -name default -exec rm -rf {} +
+    [ ! -d "$TEMPLATE/storage/default" ] || find "$TEMPLATE/storage/default" -mindepth 1 -maxdepth 1 ! -name 'moz-extension+++*' -exec rm -rf {} +
+}
+
+# First start on a new PC (for example after git clone): load the settings file.
+if [[ $MODE = run || $MODE = edit ]] && [ ! -f "$TEMPLATE/prefs.js" ] && [ -f "$HERE/my-settings.tar.gz" ]; then
+    echo "First start: loading my-settings.tar.gz"
+    "$HERE/firefox-bubble" import "$HERE/my-settings.tar.gz"
+fi
+
+# Edit mode needs the template alone; several normal windows may share it.
+mkdir -p "$TEMPLATE"
+exec 9<"$TEMPLATE"
+if flock -n -x 9; then prune_template; elif [[ $MODE = edit || $MODE = export || $MODE = import ]]; then die "close the other bubble windows first"; fi
+case $MODE in
+export)
+    OUT=${1:-$HERE/my-settings.tar.gz}
+    [ -f "$TEMPLATE/prefs.js" ] || die "nothing saved yet; use edit mode first"
+    ( umask 077; tar -czf "$OUT" -C "$TEMPLATE" . )
+    echo "Settings saved to $OUT"; exit ;;
+import)
+    [ -f "${1:-}" ] || die "usage: ./firefox-bubble import FILE"
+    NEW=$(mktemp -d "$HERE/.import.XXXXXX")
+    trap 'rm -rf "$NEW"' EXIT
+    tar -xzf "$1" -C "$NEW" --no-same-owner || die "cannot read $1"
+    [ -f "$NEW/prefs.js" ] || die "$1 is not a firefox-bubble settings file"
+    [ -z "$(find "$NEW" ! -type f ! -type d)" ] || die "$1 contains links or special files; refused"
+    if [ -n "$(ls -A "$TEMPLATE")" ]; then
+        OLD=$HERE/template-old-$(date +%Y%m%d-%H%M%S)
+        mv "$TEMPLATE" "$OLD"; echo "Previous settings kept in $OLD"
+    fi
+    rm -rf "$TEMPLATE"; mv "$NEW" "$TEMPLATE"; chmod 755 "$TEMPLATE"
+    prune_template
+    echo "Settings loaded. Start with ./firefox-bubble"; exit ;;
+esac
+[ "$MODE" = edit ] || flock -n -s 9 || die "edit mode is open; close it first"
+
+TMP=$(mktemp -d "$XDG_RUNTIME_DIR/firefox-bubble.XXXXXX")
+PROXY= BUBBLE=
+cleanup() {
+    # closing/killing this script always closes the bubble too
+    [ -z "$BUBBLE" ] || { kill "$BUBBLE" 2>/dev/null && wait "$BUBBLE" 2>/dev/null; } || true
+    [ -z "$PROXY" ] || kill "$PROXY" 2>/dev/null || true
+    rm -rf "$TMP"
+    [ "$MODE" != edit ] || prune_template
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# Sound goes through a filter that only allows playback, never the microphone.
+if [ -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
+    python3 -I "$HERE/audio-only-proxy.py" "$TMP/audio" "$XDG_RUNTIME_DIR/pulse/native" 9<&- &
+    PROXY=$!
+    for _ in $(seq 50); do [ -S "$TMP/audio" ] && break; sleep 0.05; done
+fi
+[ -S "$TMP/audio" ] || echo "firefox-bubble: no sound available" >&2
+
+HISTORY=true; [ "$MODE" != edit ] || HISTORY=false
+cat > "$TMP/policies.json" <<JSON
+{"policies": {
+  "DisableTelemetry": true, "DisableFirefoxStudies": true, "DisableAppUpdate": true,
+  "DontCheckDefaultBrowser": true, "OverrideFirstRunPage": "", "OverridePostUpdatePage": "",
+  "Permissions": {"Camera": {"BlockNewRequests": true}, "Microphone": {"BlockNewRequests": true}},
+  "Preferences": {"places.history.enabled": {"Value": $HISTORY, "Status": "locked"}},
+  "ExtensionSettings": {"uBlock0@raymondhill.net": {
+    "installation_mode": "force_installed", "private_browsing": true,
+    "install_url": "file:///opt/ublock-origin.xpi"},
+   "jid1-MnnxcxisBPnSXQ@jetpack": {
+    "installation_mode": "normal_installed", "private_browsing": true,
+    "install_url": "file:///opt/privacy-badger.xpi"},
+   "jid1-ZAdIEUB7XOzOJw@jetpack": {
+    "installation_mode": "normal_installed", "private_browsing": true,
+    "install_url": "file:///opt/duckduckgo.xpi"}}
+}}
+JSON
+echo "user:x:$UID:$(id -g)::$IN_HOME:/usr/bin/nologin" > "$TMP/passwd"
+echo "user:x:$(id -g):" > "$TMP/group"
+
+A=(--unshare-all --share-net --die-with-parent --new-session --hostname bubble --clearenv
+   # programs: read-only
+   --ro-bind /usr/lib /usr/lib --ro-bind /usr/share /usr/share
+   --ro-bind /usr/bin/bwrap /usr/bin/bwrap   # the system image loader (glycin) needs it for icons
+   --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink lib /usr/lib64
+   --proc /proc --dev /dev --tmpfs /tmp
+   --ro-bind "$TMP/passwd" /etc/passwd --ro-bind "$TMP/group" /etc/group
+   --ro-bind "$TMP/policies.json" /etc/firefox/policies/policies.json
+   --ro-bind "$HERE/ublock-origin.xpi" /opt/ublock-origin.xpi
+   --ro-bind "$HERE/privacy-badger.xpi" /opt/privacy-badger.xpi
+   --ro-bind "$HERE/duckduckgo.xpi" /opt/duckduckgo.xpi
+   # private home, in memory only
+   --perms 0700 --tmpfs "$IN_HOME" --dir "$IN_HOME/Downloads"
+   --perms 0700 --dir "$RT" --ro-bind "$WL" "$RT/wayland-0"
+   --setenv HOME "$IN_HOME" --setenv XDG_RUNTIME_DIR "$RT" --setenv PATH /usr/bin
+   --setenv WAYLAND_DISPLAY wayland-0 --setenv MOZ_ENABLE_WAYLAND 1 --setenv GDK_BACKEND wayland
+   --chdir "$IN_HOME")
+for f in fonts ssl ca-certificates resolv.conf hosts nsswitch.conf localtime ld.so.cache; do
+    A+=(--ro-bind-try "/etc/$f" "/etc/$f")
+done
+for v in LANG LC_ALL XCURSOR_THEME XCURSOR_SIZE MOZ_HEADLESS; do
+    [ -z "${!v:-}" ] || A+=(--setenv "$v" "${!v}")
+done
+# graphics acceleration (smooth video)
+for d in /dev/dri /dev/nvidia*; do A+=(--dev-bind-try "$d" "$d"); done
+for d in /sys/dev/char /sys/devices/pci*; do A+=(--ro-bind-try "$d" "$d"); done
+[ ! -S "$TMP/audio" ] || A+=(--ro-bind "$TMP/audio" "$RT/pulse/native" --setenv PULSE_SERVER "unix:$RT/pulse/native")
+if [ -n "${SHARED_FILE:-}" ]; then
+    [ -f "$SHARED_FILE" ] || die "SHARED_FILE is not a file: $SHARED_FILE"
+    A+=(--ro-bind "$SHARED_FILE" "$IN_HOME/shared/$(basename "$SHARED_FILE")")
+fi
+
+if [ "$MODE" = edit ]; then
+    A+=(--bind "$TEMPLATE" "$PROFILE")                          # writable: settings are saved
+else
+    A+=(--overlay-src "$TEMPLATE" --tmp-overlay "$PROFILE")     # changes go to memory only
+fi
+
+if [ "$MODE" = check ]; then   # same bubble, plus command-line tools to look around
+    bwrap "${A[@]}" --ro-bind /usr/bin /usr/bin --setenv REAL_HOME "$HOME" /usr/bin/bash -c '
+        t() { if eval "$2" >/dev/null 2>&1; then echo "$1: $3"; else echo "$1: $4"; fi; }
+        t "your home folder   " "ls \"$REAL_HOME\"" "REACHABLE (bad)" "not reachable (good)"
+        t "write to /usr      " "touch /usr/lib/x"  "POSSIBLE (bad)"  "blocked (good)"
+        t "D-Bus / X11        " "ls $XDG_RUNTIME_DIR/bus || ls /tmp/.X11-unix" "REACHABLE (bad)" "not reachable (good)"
+        if command -v pactl >/dev/null; then
+          t "play sound         " "head -c 40000 /dev/zero | timeout 5 pacat --playback" "works (good)" "FAILS"
+          t "list microphones   " "timeout 5 pactl list short sources" "POSSIBLE (bad)" "blocked (good)"
+          timeout 2 pacat --record 2>/dev/null | head -c 1000 > /tmp/rec
+          t "record microphone  " "test -s /tmp/rec" "POSSIBLE (bad)" "blocked (good)"
+        fi
+        echo "files in home       : $(ls "$HOME" | tr "\n" " ")"'
+else
+    bwrap "${A[@]}" /usr/lib/firefox/firefox --no-remote --name firefox-bubble --profile "$PROFILE" "$@" &
+    BUBBLE=$!
+    wait "$BUBBLE" && RC=0 || RC=$?
+    BUBBLE=
+    exit "$RC"
+fi
